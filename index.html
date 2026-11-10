@@ -536,11 +536,68 @@ async function probe(it){
   if(!S.items.includes(it))return;
   const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';v.src=it.url;
   const ok=await new Promise(res=>{const to=setTimeout(()=>res(false),8000);v.onloadeddata=()=>{clearTimeout(to);res(true)};v.onerror=()=>{clearTimeout(to);res(false)}});
-  if(!ok||!v.videoWidth){it.bad=true;it.status='Unsupported';renderList();return}
+  if(!ok||!v.videoWidth){
+    it.status='Loading decoder\u2026';it.working=true;renderList();
+    try{const m=await ffProbe(it);it.ff=true;it.meta=m;it.fpsP=Promise.resolve(m.fps);it.status='Ready';it.working=false;renderList();return}
+    catch(err){console.error('decoder:',err);it.working=false;it.bad=true;it.status='Unsupported';
+      setErr(String(err&&err.message)==='probe'?'Couldn\u2019t read '+it.file.name+'.':'This browser can\u2019t play '+it.file.name+', and the fallback decoder couldn\u2019t load here. Open the hosted page or Safari.');
+      renderList();return}}
   it.meta={w:v.videoWidth,h:v.videoHeight,dur:v.duration,fps:null};
   it.status='Ready';renderList();
   it.fpsP=estimateFps(v).then(x=>{it.meta.fps=x;renderList();v.removeAttribute('src');v.load();return x});
 }
+
+/* ---------- decoder fallback (ffmpeg.wasm), loaded only for files the browser can't play ---------- */
+const FF={base:window.__FF_BASE||'https://cdn.jsdelivr.net/npm',vf:'0.12.15',vc:'0.12.10',inst:null,loading:null,lock:Promise.resolve(),log:[],n:0};
+const ffRun=fn=>{const p=FF.lock.then(fn);FF.lock=p.catch(()=>{});return p};
+async function blobURL(url,type){const r=await fetch(url);if(!r.ok)throw new Error('fetch '+r.status);return URL.createObjectURL(new Blob([await r.arrayBuffer()],{type}))}
+function loadScript(src){return new Promise((res,rej)=>{const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=()=>rej(new Error('script'));document.head.appendChild(s)})}
+function ffLoad(){
+  if(FF.loading)return FF.loading;
+  FF.loading=(async()=>{
+    const fb=FF.base+'/@ffmpeg/ffmpeg@'+FF.vf+'/dist/umd',cb=FF.base+'/@ffmpeg/core@'+FF.vc+'/dist/umd';
+    await loadScript(fb+'/ffmpeg.js');
+    const ff=new FFmpegWASM.FFmpeg();
+    ff.on('log',({message})=>{FF.log.push(message)});
+    const cfg={coreURL:await blobURL(cb+'/ffmpeg-core.js','text/javascript'),wasmURL:await blobURL(cb+'/ffmpeg-core.wasm','application/wasm'),classWorkerURL:await blobURL(fb+'/814.ffmpeg.js','text/javascript')};
+    // the UMD build asks for a module worker, but its worker script and core are classic scripts
+    const OW=window.Worker;window.Worker=function(u){return new OW(u)};
+    try{await ff.load(cfg)}finally{window.Worker=OW}
+    FF.inst=ff;return ff})();
+  FF.loading.catch(()=>{FF.loading=null});
+  return FF.loading;
+}
+async function ffProbe(it){
+  const ff=await ffLoad();
+  it.ffPath='/in'+(++FF.n)+'/input';const dir='/in'+FF.n;
+  await ff.createDir(dir);await ff.mount('WORKERFS',{blobs:[{name:'input',data:it.file}]},dir);
+  return ffRun(async()=>{
+    FF.log=[];try{await ff.exec(['-hide_banner','-i',it.ffPath])}catch(e){}
+    const L=FF.log.join('\n'),line=(L.split('\n').find(s=>/Stream #\d+:\d+.*Video:/.test(s)))||'';
+    const dm=L.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/),sz=line.match(/\b(\d{2,5})x(\d{2,5})\b/),fp=line.match(/([\d.]+) fps/)||line.match(/([\d.]+) tbr/);
+    if(!dm||!sz)throw new Error('probe');
+    return{w:+sz[1],h:+sz[2],dur:(+dm[1])*3600+(+dm[2])*60+(+dm[3]),fps:fp?+fp[1]:null,alpha:/yuva|gbrap|rgba|bgra|argb|abgr|ya8|ya16/.test(line)}});
+}
+function ffGrabber(it,w,h,ch,t0,step){
+  const CHUNK=24,fsz=w*h*ch;let base=-1,buf=[],last=null;
+  return async k=>{
+    if(S.cancel)throw new Error('cancelled');
+    if(!(k>=base&&k<base+buf.length)&&!(buf.length&&k>=base+buf.length&&buf.length<CHUNK)){
+      const ff=FF.inst;base=k;
+      const out=await ffRun(async()=>{
+        await ff.exec(['-hide_banner','-ss',String(t0+k*step),'-i',it.ffPath,'-vf','fps='+(1/step).toFixed(4)+',scale='+w+':'+h+':flags=area','-frames:v',String(CHUNK),'-pix_fmt',ch===4?'rgba':'rgb24','-f','rawvideo','/o.raw']);
+        let d;try{d=await ff.readFile('/o.raw')}catch(e){d=new Uint8Array(0)}
+        try{await ff.deleteFile('/o.raw')}catch(e){}
+        return d});
+      const nf=Math.floor(out.length/fsz);buf=[];
+      for(let i=0;i<nf;i++)buf.push(out.slice(i*fsz,(i+1)*fsz));
+      if(!nf&&!last)throw new Error('decode failed');
+    }
+    const f=buf[k-base]||buf[buf.length-1]||last;last=f;
+    return f.slice();
+  };
+}
+const makeSource=(it,w,h,t0,t1,step,ch)=>it.ff?ffGrabber(it,w,h,ch,t0,step):makeGrabber(w,h,t0,t1,step,ch);
 
 /* ---------- extraction ---------- */
 function seek(v,t){return new Promise(res=>{
@@ -561,7 +618,8 @@ function makeGrabber(w,h,t0,t1,step,ch){
     return rgb;
   };
 }
-async function detectAlpha(dur){
+async function detectAlpha(it,dur){
+  if(it.ff)return !!it.meta.alpha;
   const w=96,h=Math.max(2,Math.round(96*vid.videoHeight/vid.videoWidth));
   const c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d',{willReadFrequently:true});
   for(const f of [0,.25,.5,.75]){
@@ -569,8 +627,8 @@ async function detectAlpha(dur){
     const d=x.getImageData(0,0,w,h).data;for(let i=3;i<d.length;i+=4)if(d[i]<250)return true}
   return false;
 }
-async function extract(t0,t1,cs,n,w,h,onP,ch){
-  const grab=makeGrabber(w,h,t0,t1,cs/100,ch),out=[];
+async function extract(it,t0,t1,cs,n,w,h,onP,ch){
+  const grab=makeSource(it,w,h,t0,t1,cs/100,ch),out=[];
   for(let k=0;k<n;k++){out.push(await grab(k));onP((k+1)/n)}
   return out;
 }
@@ -581,8 +639,8 @@ async function convertStream(it,P){
   const cs=Math.max(topCsFor(fps),CFG.fps.max);
   const w=Math.max(2,Math.min(m.w,CFG.size.max||1e9)),h=Math.max(2,Math.round(m.h*w/m.w));
   const n=Math.max(1,Math.ceil(dur*100/cs-1e-6)),ns=Math.min(n,40);
-  const ch=(await detectAlpha(dur))?4:3;
-  const grab=makeGrabber(w,h,t0,t1,cs/100,ch);
+  const ch=(await detectAlpha(it,dur))?4:3;
+  const grab=makeSource(it,w,h,t0,t1,cs/100,ch);
   const e=await getEngine();
   await rpc({type:'sinit',w,h,cs,loop:true,ns,ch});
   for(let s=0;s<ns;s++){
@@ -614,11 +672,11 @@ $('#go').onclick=run;
 async function convert(it,idx,total,limit){
   const tag=total>1?'<b>'+(idx+1)+'/'+total+'</b> \u00b7 ':'';
   const P=(f,txt)=>prog((idx+f)/total,tag+txt);
-  vid.src=it.url;
-  await new Promise(res=>{const to=setTimeout(res,8000);vid.onloadeddata=()=>{clearTimeout(to);res()}});
+  if(!it.ff){vid.src=it.url;
+  await new Promise(res=>{const to=setTimeout(res,8000);vid.onloadeddata=()=>{clearTimeout(to);res()}});}
   if(!isFinite(limit))return convertStream(it,P);
   const m=it.meta,t0=0,t1=m.dur,dur=t1-t0;
-  const ch=(await detectAlpha(dur))?4:3;
+  const ch=(await detectAlpha(it,dur))?4:3;
   const fps=(it.fpsP&&await it.fpsP)||30;
   const topCs=topCsFor(fps),maxW=Math.min(m.w,CFG.size.max||1e9),minW=Math.min(maxW,480);
   let cs=topCs,n=1,bw=m.w;
@@ -627,7 +685,7 @@ async function convert(it,idx,total,limit){
     const s=Math.min(1,maxW/m.w,Math.sqrt(420e6/(n*m.w*m.h*ch)));
     bw=Math.max(2,Math.round(m.w*s));if(bw>=minW)break}
   const bh=Math.max(2,Math.round(m.h*bw/m.w));
-  const frames=await extract(t0,t1,cs,n,bw,bh,f=>P(f*.4,'Reading frames '+Math.round(f*100)+'%'),ch);
+  const frames=await extract(it,t0,t1,cs,n,bw,bh,f=>P(f*.4,'Reading frames '+Math.round(f*100)+'%'),ch);
   const e=await getEngine();
   await new Promise(r=>{engCb=x=>{if(x.type==='ready')r()};e.send({type:'init',frames:frames.map(a=>a.buffer),w:bw,h:bh,cs,ch},frames.map(a=>a.buffer))});
   const colorsL=LAD.colors.filter(n=>n<=CFG.colors.max&&n>=CFG.colors.min);
